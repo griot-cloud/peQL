@@ -168,6 +168,27 @@ enum Bound {
     Table(Arc<dyn TableProvider>),
 }
 
+/// What a compaction replaces, for the write that replaces it.
+#[cfg(feature = "iceberg")]
+type Rewriting = Arc<crate::iceberg_table::Replaced>;
+/// Nothing is compacted in a build without a table with snapshots.
+#[cfg(not(feature = "iceberg"))]
+type Rewriting = std::convert::Infallible;
+
+/// The one snapshot a read reads of a contract's Iceberg table, and the table as the catalog
+/// had it when the read was prepared: its facts and its rows are both that snapshot's,
+/// whatever is committed to the table while the read is prepared and run.
+#[cfg(feature = "iceberg")]
+struct ReadAt {
+    location: crate::iceberg_table::IcebergLocation,
+    table: iceberg::table::Table,
+    snapshot: i64,
+}
+
+/// No table has snapshots in a build without one.
+#[cfg(not(feature = "iceberg"))]
+enum ReadAt {}
+
 /// A write in progress under one contract: see [`Engine::begin_write`].
 pub struct Writing {
     reg: Arc<Registered>,
@@ -333,6 +354,9 @@ pub struct Engine {
     /// The contracts this engine reads as of a snapshot whatever the read names: see
     /// [`Engine::with_as_of`].
     frozen: AsOf,
+    /// Whether a read validates a snapshot none of whose facts are recorded: see
+    /// [`Engine::without_validation_on_read`].
+    read_validates: bool,
     #[cfg(feature = "flight")]
     spool_root: PathBuf,
     /// Where a write lands its data files before they go to an object store, or to an
@@ -367,6 +391,7 @@ impl Engine {
             iceberg_manifests: RwLock::default(),
             signer: None,
             frozen: AsOf::default(),
+            read_validates: true,
         })
     }
 
@@ -392,6 +417,7 @@ impl Engine {
             iceberg_manifests: RwLock::default(),
             signer: None,
             frozen: AsOf::default(),
+            read_validates: true,
         }
     }
 
@@ -407,6 +433,23 @@ impl Engine {
     /// The contracts this engine reads as of a snapshot ([`Engine::with_as_of`]).
     pub fn as_of(&self) -> &AsOf {
         &self.frozen
+    }
+
+    /// Where a write to a table in another store keeps its files until it commits: what a
+    /// write, or a compaction, has room for is what this filesystem has free.
+    pub fn staging(&self) -> &std::path::Path {
+        &self.staging_root
+    }
+
+    /// A read of an Iceberg table's snapshot none of whose facts are recorded (it was written
+    /// by something other than peQL, or under another compilation of the contract) is refused
+    /// [`PeqlError::NotValidated`], and validates nothing: for a host whose readers keep
+    /// nothing they find, so that a validation inside a read would be made again by the next
+    /// reader, and which validates a table once, in a write of its own
+    /// ([`Engine::validate`]), where the facts are recorded for every reader after.
+    pub fn without_validation_on_read(mut self) -> Engine {
+        self.read_validates = false;
+        self
     }
 
     pub fn with_store(mut self, store: Arc<dyn ContractStore>) -> Engine {
@@ -720,7 +763,14 @@ impl Engine {
                             .insert(name.to_owned(), m);
                     }
                     None => {
-                        self.refresh(name, Utc::now(), Some(snapshot)).await?;
+                        // The facts of the snapshot that was current when this looked, as
+                        // the recorded ones above are: a commit made while the table was
+                        // validated does not make them unknown.
+                        let (_, m) = self.refresh(name, Utc::now(), Some(snapshot)).await?;
+                        self.iceberg_manifests
+                            .write()
+                            .expect("lock")
+                            .insert(name.to_owned(), m);
                     }
                 }
                 Ok(())
@@ -728,13 +778,53 @@ impl Engine {
         }
     }
 
-    /// The facts of a contract bound to an Iceberg table for one snapshot, recorded now if
-    /// they were not.
-    async fn ensure_manifest_as_of(&self, name: &str, snapshot_id: i64) -> Result<Manifest> {
-        if let Some(m) = self.manifest_as_of(name, snapshot_id).await? {
-            return Ok(m);
+    /// The snapshot a read of `name` reads when its contract is bound to an Iceberg table:
+    /// `asked`, or the table's current one, with the table loaded once; `None` for a contract
+    /// bound to anything else.
+    #[cfg(feature = "iceberg")]
+    async fn read_at(&self, name: &str, asked: Option<i64>) -> Result<Option<ReadAt>> {
+        let reg = self.get(name)?;
+        let Bound::Files(Location::Iceberg(location)) = self.bound(&reg)? else {
+            return Ok(None);
+        };
+        let (table, snapshot) = self.iceberg_snapshot(&location, name, asked).await?;
+        Ok(Some(ReadAt {
+            location,
+            table,
+            snapshot,
+        }))
+    }
+
+    #[cfg(not(feature = "iceberg"))]
+    async fn read_at(&self, _name: &str, _asked: Option<i64>) -> Result<Option<ReadAt>> {
+        Ok(None)
+    }
+
+    /// What contract `name` knows of the snapshot a read reads: its recorded facts, or those
+    /// of the writes since the last recorded, or, for data peQL did not write under this
+    /// contract, a validation of the snapshot whole, recorded for the next read; or a refusal
+    /// to validate inside a read, for an engine [`Engine::without_validation_on_read`].
+    #[cfg(feature = "iceberg")]
+    async fn facts_at(&self, name: &str, at: &ReadAt) -> Result<Manifest> {
+        let reg = self.get(name)?;
+        match self
+            .iceberg_facts(&at.location, &at.table, at.snapshot, &reg)
+            .await?
+        {
+            Some(m) => Ok(m),
+            None if self.read_validates => {
+                Ok(self.refresh(name, Utc::now(), Some(at.snapshot)).await?.1)
+            }
+            None => Err(PeqlError::NotValidated {
+                contract: name.to_owned(),
+                snapshot: at.snapshot,
+            }),
         }
-        Ok(self.refresh(name, Utc::now(), Some(snapshot_id)).await?.1)
+    }
+
+    #[cfg(not(feature = "iceberg"))]
+    async fn facts_at(&self, _name: &str, at: &ReadAt) -> Result<Manifest> {
+        match *at {}
     }
 
     // ── write and validate ──────────────────────────────────────────────────
@@ -785,14 +875,13 @@ impl Engine {
         self.begin(name, mode, None, on_violation).await
     }
 
-    /// [`Engine::begin_write`]; with `rewrite`, a write to an Iceberg table that replaces the
-    /// files of that snapshot (named by their paths) with its own, which hold the same rows
-    /// (a compaction).
+    /// [`Engine::begin_write`]; with `rewrite`, a write to an Iceberg table that replaces
+    /// those files of a snapshot with its own, which hold the same rows (a compaction).
     async fn begin(
         &self,
         name: &str,
         mode: WriteMode,
-        rewrite: Option<(i64, Vec<String>)>,
+        rewrite: Option<Rewriting>,
         on_violation: OnWriteViolation,
     ) -> Result<Writing> {
         if let Some(snapshot) = self.frozen.get(name) {
@@ -837,7 +926,7 @@ impl Engine {
             Location::Iceberg(t) => {
                 use crate::iceberg_table::WriteKind;
                 let kind = match (&rewrite, mode) {
-                    (Some((of, _)), _) => WriteKind::Rewrite(*of),
+                    (Some(replaced), _) => WriteKind::Rewrite(replaced.clone()),
                     (None, WriteMode::Overwrite) => WriteKind::Overwrite,
                     (None, WriteMode::Append) => WriteKind::Append,
                 };
@@ -871,7 +960,10 @@ impl Engine {
             staged,
             #[cfg(feature = "iceberg")]
             iceberg,
-            removed: rewrite.map(|(_, files)| files).unwrap_or_default(),
+            #[cfg(feature = "iceberg")]
+            removed: rewrite.map(|r| r.paths()).unwrap_or_default(),
+            #[cfg(not(feature = "iceberg"))]
+            removed: Vec::new(),
         })
     }
 
@@ -1090,7 +1182,7 @@ impl Engine {
             let mut entry = binding::file_entry(dir, &path, &flag_columns)?;
             #[cfg(feature = "iceberg")]
             if let Some(iw) = &w.iceberg {
-                entry.path = iw.table_relative(&entry.path);
+                entry.path = iw.table_path(&entry.path);
             }
             files.push(entry);
         }
@@ -1109,6 +1201,7 @@ impl Engine {
             row_schema: parcel_runtime::compiled::schema_to_defs(&cc.row_schema),
             files,
             snapshot_id: None,
+            manifest_list: None,
         };
         Ok((
             verdict,
@@ -1161,9 +1254,14 @@ impl Engine {
                 }
                 for ((reg, f), before) in bound.iter().zip(facts).zip(before) {
                     let after = match before {
-                        Some(b) => {
-                            facts::after_write(&reg.compilation, b.as_ref(), f, written_at, None)?
-                        }
+                        Some(b) => facts::after_write(
+                            &reg.compilation,
+                            b.as_ref(),
+                            f,
+                            written_at,
+                            None,
+                            None,
+                        )?,
                         None => None,
                     };
                     match &after {
@@ -1194,9 +1292,14 @@ impl Engine {
                 o.upload(dir).await?;
                 for ((reg, f), before) in bound.iter().zip(facts).zip(before) {
                     let after = match before {
-                        Some(b) => {
-                            facts::after_write(&reg.compilation, b.as_ref(), f, written_at, None)?
-                        }
+                        Some(b) => facts::after_write(
+                            &reg.compilation,
+                            b.as_ref(),
+                            f,
+                            written_at,
+                            None,
+                            None,
+                        )?,
                         None => None,
                     };
                     if reg.name() == w.contract() {
@@ -1298,15 +1401,21 @@ impl Engine {
                 DateTime::from_timestamp_millis(snap.timestamp_ms()).ok_or_else(|| {
                     PeqlError::Invalid(format!("snapshot {s} of {} has no time", t.table))
                 })?;
-            writes.push((s, at_time, write));
+            writes.push((s, snap.manifest_list().to_owned(), at_time, write));
             if replaces {
                 break;
             }
             at = snap.parent_snapshot_id();
         }
-        for (s, at_time, write) in writes.into_iter().rev() {
-            let Some(m) =
-                facts::after_write(&reg.compilation, known.as_ref(), &write, at_time, Some(s))?
+        for (s, list, at_time, write) in writes.into_iter().rev() {
+            let Some(m) = facts::after_write(
+                &reg.compilation,
+                known.as_ref(),
+                &write,
+                at_time,
+                Some(s),
+                Some(&list),
+            )?
             else {
                 return Ok(None);
             };
@@ -1316,26 +1425,30 @@ impl Engine {
         Ok(known)
     }
 
-    /// Rewrite a contract's Iceberg table into fewer, larger files: when the table's current
-    /// snapshot holds at least `min_small_files` (and at least two) data files smaller than
-    /// `small_file_bytes`, every row of it, as stored, is written again under the contract's
-    /// layout and committed as one snapshot that replaces that snapshot's files and keeps
-    /// every file appended to the table since, so a table written to while it is compacted is
-    /// still compacted; the facts of the new snapshot are its parent's with the files
-    /// replaced, and the report is of the rows rewritten. The rows do not change, and no file
-    /// is deleted: the snapshot before stays readable until it is expired. `None` when there
-    /// is nothing to compact.
+    /// Rewrite the small files of a contract's Iceberg table as fewer, larger ones: when the
+    /// table's current snapshot holds at least `min_small_files` (and at least two) data
+    /// files smaller than `small_file_bytes`, the rows of those files, as stored, are written
+    /// again under the contract's layout and committed as one snapshot that replaces those
+    /// files and keeps every other file of the table, those appended since among them, so a
+    /// table written to while it is compacted is still compacted. A file that is not small
+    /// is not read: what a compaction costs is the small files, not the table. The small
+    /// files are taken in path order while they add up to no more than `budget_bytes`, what
+    /// the caller has room to write again; the rest wait for the next compaction. The facts
+    /// of the new snapshot are its parent's with the files replaced, and the report is of the
+    /// rows rewritten. The rows do not change, and no file is deleted: the snapshot before
+    /// stays readable until it is expired. `None` when there is nothing to compact.
     ///
     /// Refused with [`PeqlError::Conflict`] when, since the snapshot it read, an overwrite, a
-    /// delete or another compaction replaced or removed that snapshot's files, or delete files
-    /// were added; when the table keeps moving through every attempt to carry forward what
-    /// was appended, likewise.
+    /// delete or another compaction replaced or removed any of the files it replaces, or
+    /// delete files were added; when the table keeps moving through every attempt to carry
+    /// forward what was appended, likewise.
     #[cfg(feature = "iceberg")]
     pub async fn compact(
         &self,
         name: &str,
         small_file_bytes: u64,
         min_small_files: usize,
+        budget_bytes: u64,
     ) -> Result<Option<WriteReport>> {
         let reg = self.get(name)?;
         let Bound::Files(Location::Iceberg(t)) = self.bound(&reg)? else {
@@ -1344,21 +1457,47 @@ impl Engine {
             )));
         };
         let (table, snapshot) = self.iceberg_snapshot(&t, name, None).await?;
-        let files = t.files(&table, snapshot).await?;
-        let small = files.iter().filter(|f| f.bytes < small_file_bytes).count();
-        if small < min_small_files.max(2) {
+        let Some(replaced) = t
+            .small_files(
+                &table,
+                snapshot,
+                small_file_bytes,
+                min_small_files,
+                budget_bytes,
+            )
+            .await?
+        else {
             return Ok(None);
-        }
+        };
+        let replaced = Arc::new(replaced);
+        let compacted = self.rewrite(name, &reg, &t, replaced.clone()).await;
+        // What the files were read through goes whatever became of the rewrite; a refusal to
+        // remove it does not hide why the rewrite failed.
+        let discarded = replaced.discard(compacted.is_ok()).await;
+        let report = compacted?;
+        discarded?;
+        Ok(Some(report))
+    }
+
+    /// Write the rows of the files `replaced` names again, as few files, and commit them in
+    /// the files' place.
+    #[cfg(feature = "iceberg")]
+    async fn rewrite(
+        &self,
+        name: &str,
+        reg: &Registered,
+        t: &crate::iceberg_table::IcebergLocation,
+        replaced: Rewriting,
+    ) -> Result<WriteReport> {
         let c = &reg.compilation;
         // Every column of the table, not only the contract's: the rows are copied as stored.
-        let stored = t.whole(&table, snapshot).await?;
-        let replaced = files.into_iter().map(|f| f.relative).collect();
+        let stored = t.whole(replaced.view(), replaced.of).await?;
         let w = self
             // The rows are rewritten as stored: a compaction neither refuses nor sets aside any.
             .begin(
                 name,
                 WriteMode::Overwrite,
-                Some((snapshot, replaced)),
+                Some(replaced),
                 OnWriteViolation::Warn,
             )
             .await?;
@@ -1382,7 +1521,7 @@ impl Engine {
             .write_parquet(&binding::local_url(w.dir()?, true)?, options, Some(parquet))
             .await?;
         w.rows.fetch_add(written_rows(&counts)?, Ordering::SeqCst);
-        Ok(Some(self.finish_write(w).await?))
+        self.finish_write(w).await
     }
 
     /// Validate a contract over the whole of its data and record its facts: of snapshot `at`
@@ -1415,7 +1554,10 @@ impl Engine {
             row_schema: parcel_runtime::compiled::schema_to_defs(&cc.row_schema),
             files,
             snapshot_id: verdict.snapshot_id,
+            manifest_list: None,
         };
+        #[cfg(feature = "iceberg")]
+        let mut manifest = manifest;
         match &location {
             Location::Local(root) => manifest.save(root)?,
             Location::Object(o) => {
@@ -1428,6 +1570,10 @@ impl Engine {
             #[cfg(feature = "iceberg")]
             Location::Iceberg(t) => {
                 let (table, snapshot) = self.iceberg_snapshot(t, name, verdict.snapshot_id).await?;
+                manifest.manifest_list = table
+                    .metadata()
+                    .snapshot_by_id(snapshot)
+                    .map(|s| s.manifest_list().to_owned());
                 t.save_facts(&table, &manifest).await?;
                 if table.metadata().current_snapshot_id() == Some(snapshot) {
                     self.iceberg_manifests
@@ -1469,6 +1615,7 @@ impl Engine {
                         row_schema: parcel_runtime::compiled::schema_to_defs(&cc.row_schema),
                         files: Vec::new(),
                         snapshot_id: None,
+                        manifest_list: None,
                     },
                 );
                 Ok(verdict)
@@ -1728,19 +1875,25 @@ impl Engine {
         name: &str,
         caller: &Caller,
         resolution: &Resolution,
+        at: Option<&ReadAt>,
     ) -> Result<LogicalPlan> {
         let reg = self.visible(name, caller)?;
         let cc = &reg.compilation.contract;
         let stored = resolution.flags_materialised;
+        #[cfg(not(feature = "iceberg"))]
+        let _ = at;
         let provider = match self.bound(&reg)? {
             Bound::Table(t) => t,
             #[cfg(feature = "iceberg")]
-            Bound::Files(Location::Iceberg(t)) => {
-                let (table, snapshot) = self
-                    .iceberg_snapshot(&t, name, resolution.snapshot_id)
-                    .await?;
-                t.provider(&table, cc, stored, snapshot).await?
-            }
+            Bound::Files(Location::Iceberg(t)) => match at {
+                Some(at) => t.provider(&at.table, cc, stored, at.snapshot).await?,
+                None => {
+                    let (table, snapshot) = self
+                        .iceberg_snapshot(&t, name, resolution.snapshot_id)
+                        .await?;
+                    t.provider(&table, cc, stored, snapshot).await?
+                }
+            },
             Bound::Files(_) => self.bindings.provider(cc, stored).await?,
         };
         let bound: Arc<dyn TableProvider> = Arc::new(BoundTable {
@@ -1912,18 +2065,43 @@ impl Engine {
             if t.schema().is_some() {
                 return Err(PeqlError::UnknownContract(t.to_string()));
             }
-            self.visible(&name, caller)?;
-            let (resolution, manifest) = match as_of.get(&name).or_else(|| self.frozen.get(&name)) {
+            // Nothing of the data, not even whether there is any, is looked at for a caller
+            // the contract refuses.
+            let admitted = self.visible(&name, caller)?;
+            parcel_runtime::verify_pins(&admitted.compilation.contract.functions)?;
+            if let Some(rule) =
+                parcel_runtime::plan::refusal(&admitted.compilation.contract, caller)?
+            {
+                return Err(PeqlError::Denied {
+                    contract: admitted.compilation.contract.name.clone(),
+                    rule,
+                });
+            }
+            let asked = as_of.get(&name).or_else(|| self.frozen.get(&name));
+            let at = self.read_at(&name, asked).await?;
+            let (resolution, manifest) = match &at {
+                // A table with snapshots is read at one of them, settled here once.
+                Some(at) => {
+                    let known = self.facts_at(&name, at).await?;
+                    #[cfg(feature = "iceberg")]
+                    if asked.is_none() {
+                        // What is known of the table as it stood when last read.
+                        self.iceberg_manifests
+                            .write()
+                            .expect("lock")
+                            .insert(name.clone(), known.clone());
+                    }
+                    self.resolve_with(&name, caller, on_violation, || Ok(Some(known)))?
+                }
+                None if asked.is_some() => return Err(no_snapshots(&name)),
                 None => {
                     self.ensure_manifest(&name).await?;
                     self.resolve(&name, caller, on_violation)?
                 }
-                Some(snapshot) => {
-                    let pinned = self.ensure_manifest_as_of(&name, snapshot).await?;
-                    self.resolve_with(&name, caller, on_violation, || Ok(Some(pinned)))?
-                }
             };
-            let view = self.contract_view(&name, caller, &resolution).await?;
+            let view = self
+                .contract_view(&name, caller, &resolution, at.as_ref())
+                .await?;
             ctx.register_table(t.clone(), Arc::new(ViewTable::new(view, None)))?;
             let reg = self.get(&name)?;
             for s in parcel_runtime::plan::active_shapes(&reg.compilation.contract, caller)? {
