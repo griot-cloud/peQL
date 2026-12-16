@@ -129,7 +129,8 @@ pub fn checks(
 
 /// What a contract knows about its data after a write, from what it knew before (`before`,
 /// `None` for data with no rows) and the write's facts, at `written_at` and, for a table
-/// with snapshots, the snapshot the write committed. `Ok(None)` when `before` or the write's
+/// with snapshots, the snapshot the write committed and the manifest list it has. `Ok(None)`
+/// when `before` or the write's
 /// facts were computed under another compilation of the contract (another engine wrote under
 /// another form of it): then nothing is known until the data is validated under this one.
 pub fn after_write(
@@ -138,6 +139,7 @@ pub fn after_write(
     write: &WriteFacts,
     written_at: DateTime<Utc>,
     snapshot_id: Option<i64>,
+    manifest_list: Option<&str>,
 ) -> Result<Option<Manifest>> {
     let cc = &c.contract;
     let w = &write.facts;
@@ -220,6 +222,7 @@ pub fn after_write(
     m.files.sort_by(|a, b| a.path.cmp(&b.path));
     m.data_hash = manifest::data_hash(&m.files);
     m.snapshot_id = snapshot_id;
+    m.manifest_list = manifest_list.map(str::to_owned);
     m.breached = breached(c, &m.failures, &m.guarantees);
     m.valid = m.breached.is_empty();
     Ok(Some(m))

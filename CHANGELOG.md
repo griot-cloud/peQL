@@ -5,6 +5,29 @@ based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]: the engine cut for a guest
 
+**Changed**
+- What peQL knows of an Iceberg snapshot's rows is kept with the snapshot. A write records the
+  facts of the rows it wrote in `peql/` under the directory it writes the table's metadata to
+  (`write.metadata.path` when the table sets it, `<location>/metadata` otherwise) and names
+  that directory in the snapshot's summary (`peql.facts`); its data files go under
+  `write.data.path` when the table sets it. A file is named in the facts by the path the table
+  records for it, never relative to where the table was opened, so whoever opens the table
+  finds the facts of every snapshot where its writer recorded them. Facts name the manifest
+  list they describe and are taken only for a snapshot that still has that list: a commit
+  rebased onto another parent keeps its snapshot id and not its writer's facts. The facts
+  format is 4; facts of an earlier format are not read.
+- A read of an Iceberg table settles on one snapshot for the whole read.
+- `Engine::without_validation_on_read()`: a read of a snapshot whose rows no recorded facts
+  account for is refused with `PeqlError::NotValidated`, naming the contract and the snapshot,
+  and validates nothing. For a host that validates on a machine of its choosing
+  (`Engine::validate`), never inside a reader.
+- `Engine::compact(name, small_file_bytes, min_small_files, budget_bytes)` (was three
+  arguments): a compaction reads and rewrites the small files only, those that share a
+  partition with another, in path order while they add up to no more than `budget_bytes`. A
+  file that is not small is not read or written again. The rewrite's snapshot names the
+  snapshots whose files it still holds beside its own (`peql.carried`).
+- `Engine::staging()`: the directory the engine stages writes in.
+
 **Fixed**
 - A write to an Iceberg table no longer removes columns. It adds the columns its contract
   names that the table lacks and leaves the rest: a version of a contract that does not name a

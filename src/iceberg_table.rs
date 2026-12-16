@@ -15,12 +15,22 @@
 //! What peQL knows about a snapshot's data ([`Manifest`]: the verdict, statistics, data hash
 //! and each file's contract hash, flags and hash) is kept with that snapshot: the writing
 //! contract's name and hashes in the snapshot's summary, and the rest, per contract, in one
-//! file keyed by the snapshot id beside the table's metadata
-//! (`metadata/peql/<snapshot>/<contract>.json`). A write records the facts of the rows it
-//! wrote ([`WriteFacts`]) before it commits, per contract bound to the table, in
-//! `metadata/peql/writes/<write>/<contract>.json`, and names the write in the snapshot's
-//! summary ([`SUMMARY_WRITE_ID`]); a snapshot's facts are its parent's combined with its
-//! write's, so no write reads a file it did not write.
+//! file keyed by the snapshot id in a facts directory (`<facts>/<snapshot>/<contract>.json`).
+//! A write records the facts of the rows it wrote ([`WriteFacts`]) before it commits, per
+//! contract bound to the table, in `<facts>/writes/<write>/<contract>.json`, and names the
+//! write and its facts directory in the snapshot's summary ([`SUMMARY_WRITE_ID`],
+//! [`SUMMARY_FACTS`]); a snapshot's facts are its parent's combined with its write's, so no
+//! write reads a file it did not write.
+//!
+//! A writer's facts directory is `peql/` under the directory it writes the table's metadata
+//! files to: `<location>/metadata`, or the table property `write.metadata.path` when a writer
+//! is kept to a directory of its own (its data files then go under `write.data.path`). The
+//! snapshot names the directory, so whoever opens the table, from wherever, finds the facts
+//! of every snapshot where its writer recorded them, and a file is named in the facts by the
+//! path the table records for it, never relative to where the table was opened. Facts
+//! recorded for a snapshot name its parent: a commit that was rebased onto another parent
+//! keeps its snapshot id, and the facts its writer recorded for the snapshot it had are not
+//! taken for the one the table has.
 //!
 //! ```no_run
 //! # async fn f(catalog: std::sync::Arc<dyn iceberg::Catalog>) -> peql::Result<()> {
@@ -34,7 +44,7 @@
 //! # Ok(()) }
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -52,7 +62,7 @@ use datafusion::scalar::ScalarValue;
 use datafusion_iceberg::IcebergStaticTableProvider;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, ManifestContentType,
-    ManifestFile, ManifestListWriter, TableMetadata,
+    ManifestEntry, ManifestFile, ManifestListWriter, ManifestWriterBuilder, TableMetadata,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction, UpdateSchemaAction};
@@ -75,13 +85,24 @@ pub const SUMMARY_CONTRACT_HASH: &str = "peql.contract-hash";
 pub const SUMMARY_COMPILATION_HASH: &str = "peql.compilation-hash";
 /// `append` or `overwrite`: what the write did, whatever operation the snapshot records.
 pub const SUMMARY_WRITE: &str = "peql.write";
-/// The write that made the snapshot, whose facts are under `metadata/peql/writes/<id>/`.
+/// The write that made the snapshot, whose facts are under `<facts>/writes/<id>/`.
 pub const SUMMARY_WRITE_ID: &str = "peql.write-id";
+/// The facts directory of the write that made the snapshot (a store URL or an absolute path,
+/// no trailing `/`): the write's own facts are under `writes/<write>/` there, and the
+/// snapshot's, as its writer recorded them, under `<snapshot>/`.
+pub const SUMMARY_FACTS: &str = "peql.facts";
+/// Snapshot summary key, on a rewrite's snapshot: the snapshots, other than itself, that
+/// added a data file it still holds, as comma-separated ids in ascending order (empty when it
+/// holds only its own files). A rewrite replaces some files and keeps the rest where their
+/// writers left them, so which earlier writes still hold a file of the table cannot be told
+/// from counts: whoever must know (which writers' directories a reader needs, which
+/// snapshots an expiry may drop) reads it here, and reads no manifest.
+pub const SUMMARY_CARRIED: &str = "peql.carried";
 
-/// Where a contract's facts for one snapshot live, under the table's location.
-const FACTS_DIR: &str = "metadata/peql";
-/// Where the facts of each write's rows live, under the table's location.
-const WRITES_DIR: &str = "metadata/peql/writes";
+/// peQL's facts directory, under a directory of the table's metadata files.
+const FACTS_DIR: &str = "peql";
+/// The facts of each write's rows, under a facts directory.
+const WRITES_DIR: &str = "writes";
 
 /// Contracts bound to tables in one Iceberg catalog. A contract whose document says
 /// `binding: {iceberg: <namespace>.<table>}` is bound to that table in the catalog: every part
@@ -154,11 +175,66 @@ pub struct IcebergLocation {
 /// A data file a snapshot holds, alive in it.
 #[derive(Clone, Debug)]
 pub struct SnapshotFile {
-    /// As the table's metadata records it.
+    /// As the table's metadata records it: what the facts name the file by.
     pub path: String,
-    /// Relative to the table's location.
-    pub relative: String,
     pub bytes: u64,
+}
+
+/// What a compaction replaces: some of the data files of one snapshot
+/// ([`IcebergLocation::small_files`]), which it reads and writes again as fewer files.
+#[derive(Debug)]
+pub(crate) struct Replaced {
+    /// The snapshot the files are alive in.
+    pub of: i64,
+    /// The files, in path order.
+    pub files: Vec<SnapshotFile>,
+    /// What they add up to.
+    totals: Totals,
+    /// The manifests of `of` that list any of them. Manifests are immutable, so while each
+    /// is still listed by the table's current snapshot, none of the files has been replaced,
+    /// removed or deleted from.
+    manifests: HashSet<String>,
+    /// For each of those manifests that lists other files too, a manifest of those alone:
+    /// what the rewrite lists in its place.
+    kept: Vec<ManifestFile>,
+    kept_totals: Totals,
+    /// The snapshots that added the files those manifests keep.
+    kept_from: BTreeSet<i64>,
+    /// For each manifest of `of` that lists none of the files: the snapshots that added the
+    /// data files it lists.
+    held_from: HashMap<String, BTreeSet<i64>>,
+    /// The table with `of` listing the files and no other.
+    view: Table,
+    /// What was written to read the files through, of no use once they are read.
+    scratch: Vec<String>,
+}
+
+impl Replaced {
+    /// The files, by the paths the table records.
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    /// The table with snapshot `of` listing the files and no other, for the compaction to
+    /// read.
+    pub fn view(&self) -> &Table {
+        &self.view
+    }
+
+    /// Remove what the compaction no longer needs: what the files were read through, and,
+    /// when it did not commit, the manifests it would have listed.
+    pub async fn discard(&self, committed: bool) -> Result<()> {
+        let io = self.view.file_io();
+        for path in &self.scratch {
+            io.delete(path).await?;
+        }
+        if !committed {
+            for m in &self.kept {
+                io.delete(&m.manifest_path).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl IcebergLocation {
@@ -231,6 +307,240 @@ impl IcebergLocation {
         ))
     }
 
+    /// What a compaction of `snapshot` replaces: its data files of fewer than
+    /// `small_file_bytes` bytes, in path order, as many as add up to no more than
+    /// `budget_bytes` (what the compaction has room to rewrite; the rest are left for the
+    /// next), those of them that share a partition with another (a small file alone in its
+    /// partition would be written again as one small file), when they are at least
+    /// `min_small_files` and two. `None` when they are fewer.
+    /// The files that are not small are not read, copied or listed again, except in a
+    /// manifest of their own where one manifest listed them beside a small file.
+    pub(crate) async fn small_files(
+        &self,
+        table: &Table,
+        snapshot: i64,
+        small_file_bytes: u64,
+        min_small_files: usize,
+        budget_bytes: u64,
+    ) -> Result<Option<Replaced>> {
+        let md = table.metadata();
+        if md.format_version() != FormatVersion::V2 {
+            return Err(PeqlError::Invalid(format!(
+                "{} is Iceberg format {:?}; peQL rewrites format 2 tables",
+                self.table,
+                md.format_version()
+            )));
+        }
+        let snap = md
+            .snapshot_by_id(snapshot)
+            .ok_or_else(|| self.no_snapshot(snapshot))?;
+        let list = table.manifest_list_reader(snap).load().await?;
+        // Every alive data file, with the manifest that lists it.
+        let mut alive: Vec<(usize, Arc<ManifestEntry>)> = Vec::new();
+        for (at, m) in list.entries().iter().enumerate() {
+            if m.content != ManifestContentType::Data {
+                return Err(PeqlError::Invalid(format!(
+                    "{} has delete files (snapshot {} added them), which peQL does not write;                      it is not compacted",
+                    self.table, m.added_snapshot_id
+                )));
+            }
+            for e in table.manifest_reader().read(m).await?.entries() {
+                if e.is_alive() && e.content_type() == DataContentType::Data {
+                    alive.push((at, e.clone()));
+                }
+            }
+        }
+        let mut small: Vec<&(usize, Arc<ManifestEntry>)> = alive
+            .iter()
+            .filter(|(_, e)| e.data_file().file_size_in_bytes() < small_file_bytes)
+            .collect();
+        small.sort_by(|a, b| a.1.file_path().cmp(b.1.file_path()));
+        let mut room = budget_bytes;
+        small.retain(|(_, e)| {
+            let bytes = e.data_file().file_size_in_bytes();
+            let fits = bytes <= room;
+            if fits {
+                room -= bytes;
+            }
+            fits
+        });
+        let partition = |m: usize, e: &ManifestEntry| {
+            format!(
+                "{}:{:?}",
+                list.entries()[m].partition_spec_id,
+                e.data_file().partition()
+            )
+        };
+        let mut sharing: HashMap<String, usize> = HashMap::new();
+        for (m, e) in &small {
+            *sharing.entry(partition(*m, e)).or_default() += 1;
+        }
+        small.retain(|(m, e)| sharing[&partition(*m, e)] >= 2);
+        if small.len() < min_small_files.max(2) {
+            return Ok(None);
+        }
+        let replaced: HashSet<&str> = small.iter().map(|(_, e)| e.file_path()).collect();
+        let touched: HashSet<usize> = small.iter().map(|(at, _)| *at).collect();
+        let sequence = snap.sequence_number();
+        let dir = md.metadata_location()?;
+        let mut written = Vec::new();
+        let made = async {
+            // Each manifest that lists a replaced file is itself replaced: by one of the
+            // files it lists that stay, when there are any.
+            let mut kept = Vec::new();
+            let mut kept_totals = Totals::default();
+            let mut kept_from = BTreeSet::new();
+            let mut held_from: HashMap<String, BTreeSet<i64>> = HashMap::new();
+            for (at, e) in &alive {
+                if !touched.contains(at) {
+                    let of = &list.entries()[*at];
+                    held_from
+                        .entry(of.manifest_path.clone())
+                        .or_default()
+                        .insert(e.snapshot_id().unwrap_or(of.added_snapshot_id));
+                }
+            }
+            let mut read = Vec::new();
+            for at in 0..list.entries().len() {
+                if !touched.contains(&at) {
+                    continue;
+                }
+                let of = &list.entries()[at];
+                let (go, stay): (Vec<_>, Vec<_>) = alive
+                    .iter()
+                    .filter(|(m, _)| *m == at)
+                    .map(|(_, e)| e)
+                    .partition(|e| replaced.contains(e.file_path()));
+                if !stay.is_empty() {
+                    let m = self
+                        .existing(table, of, &stay, snapshot, sequence, &dir, &mut written)
+                        .await?;
+                    for e in &stay {
+                        kept_totals.files += 1;
+                        kept_totals.records += e.data_file().record_count();
+                        kept_totals.bytes += e.data_file().file_size_in_bytes();
+                        kept_from.insert(e.snapshot_id().unwrap_or(of.added_snapshot_id));
+                    }
+                    kept.push(m);
+                }
+                read.push(
+                    self.existing(table, of, &go, snapshot, sequence, &dir, &mut written)
+                        .await?,
+                );
+            }
+            // The table with `snapshot` listing the replaced files and no other: what the
+            // compaction reads.
+            let mut totals = Totals::default();
+            for (_, e) in &small {
+                totals.files += 1;
+                totals.records += e.data_file().record_count();
+                totals.bytes += e.data_file().file_size_in_bytes();
+            }
+            let reads = format!("{dir}/peql-rewrite-reads-{}.avro", Uuid::new_v4());
+            written.push(reads.clone());
+            let mut writer = ManifestListWriter::v2(
+                table.file_io().new_output(&reads)?.writer().await?,
+                snapshot,
+                snap.parent_snapshot_id(),
+                sequence,
+            );
+            writer.add_manifests(read.iter().cloned())?;
+            writer.close().await?;
+            let view = listing(table, snapshot, &reads, &totals)?;
+            let scratch = read
+                .iter()
+                .map(|m| m.manifest_path.clone())
+                .chain([reads])
+                .collect();
+            Ok::<_, PeqlError>(Replaced {
+                of: snapshot,
+                files: small
+                    .iter()
+                    .map(|(_, e)| SnapshotFile {
+                        path: e.file_path().to_owned(),
+                        bytes: e.data_file().file_size_in_bytes(),
+                    })
+                    .collect(),
+                totals,
+                manifests: touched
+                    .iter()
+                    .map(|at| list.entries()[*at].manifest_path.clone())
+                    .collect(),
+                kept,
+                kept_totals,
+                kept_from,
+                held_from,
+                view,
+                scratch,
+            })
+        }
+        .await;
+        if made.is_err() {
+            for path in &written {
+                table.file_io().delete(path).await?;
+            }
+        }
+        made.map(Some)
+    }
+
+    /// A manifest of `entries`, files that manifest `of` of `snapshot` lists, each as the
+    /// table has it (the snapshot and the sequence numbers it was added with), written beside
+    /// the table's metadata and named in `written`.
+    #[allow(clippy::too_many_arguments)]
+    async fn existing(
+        &self,
+        table: &Table,
+        of: &ManifestFile,
+        entries: &[&Arc<ManifestEntry>],
+        snapshot: i64,
+        sequence: i64,
+        dir: &str,
+        written: &mut Vec<String>,
+    ) -> Result<ManifestFile> {
+        let md = table.metadata();
+        let spec = md
+            .partition_spec_by_id(of.partition_spec_id)
+            .ok_or_else(|| {
+                PeqlError::Invalid(format!(
+                    "{} has no partition spec {}, which manifest {} is written under",
+                    self.table, of.partition_spec_id, of.manifest_path
+                ))
+            })?;
+        let path = format!("{dir}/peql-rewrite-{}.avro", Uuid::new_v4());
+        written.push(path.clone());
+        let mut writer = ManifestWriterBuilder::new(
+            table.file_io().new_output(&path)?,
+            Some(snapshot),
+            md.current_schema().clone(),
+            spec.as_ref().clone(),
+        )
+        .build_v2_data();
+        for e in entries {
+            let unnumbered = |what: &str| {
+                PeqlError::Invalid(format!(
+                    "{}: {} is listed in {} with no {what}",
+                    self.table,
+                    e.file_path(),
+                    of.manifest_path
+                ))
+            };
+            writer.add_existing_file(
+                e.data_file().clone(),
+                e.snapshot_id().ok_or_else(|| unnumbered("snapshot"))?,
+                e.sequence_number()
+                    .ok_or_else(|| unnumbered("sequence number"))?,
+                e.file_sequence_number,
+            )?;
+        }
+        let mut m = writer.write_manifest_file().await?;
+        // Every entry carries its own numbers; the manifest is one of `snapshot`'s.
+        m.sequence_number = sequence;
+        if m.min_sequence_number < 0 {
+            m.min_sequence_number = sequence;
+        }
+        Ok(m)
+    }
+
     /// The data files alive in `snapshot`, in path order.
     pub async fn files(&self, table: &Table, snapshot: i64) -> Result<Vec<SnapshotFile>> {
         let snap = table
@@ -238,7 +548,6 @@ impl IcebergLocation {
             .snapshot_by_id(snapshot)
             .ok_or_else(|| self.no_snapshot(snapshot))?;
         let list = table.manifest_list_reader(snap).load().await?;
-        let root = table.metadata().location().trim_end_matches('/').to_owned();
         let mut out = Vec::new();
         for m in list.entries() {
             let manifest = table.manifest_reader().read(m).await?;
@@ -246,19 +555,13 @@ impl IcebergLocation {
                 if !e.is_alive() || e.content_type() != DataContentType::Data {
                     continue;
                 }
-                let path = e.file_path().to_owned();
-                let relative = path
-                    .strip_prefix(&root)
-                    .map(|p| p.trim_start_matches('/').to_owned())
-                    .unwrap_or_else(|| path.clone());
                 out.push(SnapshotFile {
                     bytes: e.data_file().file_size_in_bytes(),
-                    path,
-                    relative,
+                    path: e.file_path().to_owned(),
                 });
             }
         }
-        out.sort_by(|a, b| a.relative.cmp(&b.relative));
+        out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 
@@ -274,7 +577,7 @@ impl IcebergLocation {
         for f in files {
             let meta = footer(table, &f.path, f.bytes).await?;
             out.push(binding::entry_from_footer(
-                f.relative.clone(),
+                f.path.clone(),
                 f.bytes,
                 &meta,
                 flag_columns,
@@ -284,47 +587,102 @@ impl IcebergLocation {
         Ok(out)
     }
 
-    fn facts_path(table: &Table, snapshot: i64, contract: &str) -> String {
+    /// The facts directory this opener of the table records in: `peql/` under the directory
+    /// it writes the table's metadata files to, which is the table property
+    /// `write.metadata.path` when it is set and `<location>/metadata` otherwise.
+    pub(crate) fn own_facts(table: &Table) -> Result<String> {
+        Ok(format!(
+            "{}/{FACTS_DIR}",
+            table.metadata().metadata_location()?.trim_end_matches('/')
+        ))
+    }
+
+    /// The facts directory under the table's own location, whoever opens it.
+    fn table_facts(table: &Table) -> String {
         format!(
-            "{}/{FACTS_DIR}/{snapshot}/{}.json",
-            table.metadata().location().trim_end_matches('/'),
-            contract.replace('/', "__")
+            "{}/metadata/{FACTS_DIR}",
+            table.metadata().location().trim_end_matches('/')
         )
     }
 
-    /// What one contract knows about the data of one snapshot, if it has been recorded.
+    /// The facts directory of the write that made `snapshot`, as its summary names it.
+    fn writer_facts(snapshot: &iceberg::spec::Snapshot) -> Option<&str> {
+        snapshot
+            .summary()
+            .additional_properties
+            .get(SUMMARY_FACTS)
+            .map(|d| d.trim_end_matches('/'))
+            .filter(|d| !d.is_empty())
+    }
+
+    fn facts_file(snapshot: i64, contract: &str) -> String {
+        format!("{snapshot}/{}.json", contract.replace('/', "__"))
+    }
+
+    /// What one contract knows about the data of one snapshot, if it has been recorded for
+    /// the snapshot as the table has it: by the write that made it (in the facts directory
+    /// its summary names), by this opener, or under the table's own location. Facts recorded
+    /// for the snapshot under another parent (its commit was rebased since) are not the
+    /// snapshot's, and are passed over.
     pub async fn load_facts(
         &self,
         table: &Table,
         snapshot: i64,
         contract: &str,
     ) -> Result<Option<Manifest>> {
-        let input = table
-            .file_io()
-            .new_input(Self::facts_path(table, snapshot, contract))?;
-        if !input.exists().await? {
-            return Ok(None);
+        let snap = table
+            .metadata()
+            .snapshot_by_id(snapshot)
+            .ok_or_else(|| self.no_snapshot(snapshot))?;
+        let mut dirs: Vec<String> = Vec::with_capacity(3);
+        for dir in [
+            Self::writer_facts(snap).map(str::to_owned),
+            Some(Self::own_facts(table)?),
+            Some(Self::table_facts(table)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
-        let Some(manifest) = manifest::decode::<Manifest>(&input.read().await?).map_err(|e| {
-            PeqlError::Invalid(format!(
-                "facts of `{contract}` for snapshot {snapshot} of {} ({}): {e}",
-                self.table,
-                input.location()
-            ))
-        })?
-        else {
-            return Ok(None);
-        };
-        if manifest.snapshot_id != Some(snapshot) {
-            return Err(PeqlError::Invalid(format!(
-                "the facts of `{contract}` filed under snapshot {snapshot} of {} describe snapshot {:?}",
-                self.table, manifest.snapshot_id
-            )));
+        let file = Self::facts_file(snapshot, contract);
+        for dir in dirs {
+            let input = table.file_io().new_input(format!("{dir}/{file}"))?;
+            if !input.exists().await? {
+                continue;
+            }
+            let Some(manifest) =
+                manifest::decode::<Manifest>(&input.read().await?).map_err(|e| {
+                    PeqlError::Invalid(format!(
+                        "facts of `{contract}` for snapshot {snapshot} of {} ({}): {e}",
+                        self.table,
+                        input.location()
+                    ))
+                })?
+            else {
+                continue;
+            };
+            if manifest.snapshot_id != Some(snapshot) {
+                return Err(PeqlError::Invalid(format!(
+                    "the facts of `{contract}` filed under snapshot {snapshot} of {} ({}) \
+                     describe snapshot {:?}",
+                    self.table,
+                    input.location(),
+                    manifest.snapshot_id
+                )));
+            }
+            if manifest.manifest_list.as_deref() != Some(snap.manifest_list()) {
+                continue;
+            }
+            return Ok(Some(manifest));
         }
-        Ok(Some(manifest))
+        Ok(None)
     }
 
-    /// Record a contract's facts for the snapshot they describe.
+    /// Record a contract's facts for the snapshot they describe, as a child of the parent
+    /// the table gives it, in this opener's facts directory.
     pub async fn save_facts(&self, table: &Table, manifest: &Manifest) -> Result<()> {
         let snapshot = manifest.snapshot_id.ok_or_else(|| {
             PeqlError::Invalid(format!(
@@ -332,25 +690,40 @@ impl IcebergLocation {
                 manifest.contract
             ))
         })?;
+        let snap = table
+            .metadata()
+            .snapshot_by_id(snapshot)
+            .ok_or_else(|| self.no_snapshot(snapshot))?;
+        if manifest.manifest_list.as_deref() != Some(snap.manifest_list()) {
+            return Err(PeqlError::Invalid(format!(
+                "the facts of `{}` for snapshot {snapshot} of {} were computed over its \
+                 manifest list {:?}; the table has it with {}",
+                manifest.contract,
+                self.table,
+                manifest.manifest_list,
+                snap.manifest_list()
+            )));
+        }
         let body =
             manifest::encode(manifest).map_err(|e| PeqlError::Invalid(format!("facts: {e}")))?;
         table
             .file_io()
-            .new_output(Self::facts_path(table, snapshot, &manifest.contract))?
+            .new_output(format!(
+                "{}/{}",
+                Self::own_facts(table)?,
+                Self::facts_file(snapshot, &manifest.contract)
+            ))?
             .write(Bytes::from(body))
             .await?;
         Ok(())
     }
 
-    fn write_facts_path(table: &Table, write: &str, contract: &str) -> String {
-        format!(
-            "{}/{WRITES_DIR}/{write}/{}.json",
-            table.metadata().location().trim_end_matches('/'),
-            contract.replace('/', "__")
-        )
+    fn write_facts_file(write: &str, contract: &str) -> String {
+        format!("{WRITES_DIR}/{write}/{}.json", contract.replace('/', "__"))
     }
 
-    /// Record the facts of one write's rows under one contract, before the write commits.
+    /// Record the facts of one write's rows under one contract, before the write commits, in
+    /// this writer's facts directory, which the snapshot it commits names.
     pub(crate) async fn save_write_facts(
         &self,
         table: &Table,
@@ -361,14 +734,20 @@ impl IcebergLocation {
             .map_err(|e| PeqlError::Invalid(format!("facts of write {write}: {e}")))?;
         table
             .file_io()
-            .new_output(Self::write_facts_path(table, write, &facts.facts.contract))?
+            .new_output(format!(
+                "{}/{}",
+                Self::own_facts(table)?,
+                Self::write_facts_file(write, &facts.facts.contract)
+            ))?
             .write(Bytes::from(body))
             .await?;
         Ok(())
     }
 
-    /// The facts of the rows the write that made `snapshot` wrote, under `contract`; `None`
-    /// for a snapshot peQL did not write, or whose write did not record facts under it.
+    /// The facts of the rows the write that made `snapshot` wrote, under `contract`, read
+    /// from the facts directory the snapshot names; `None` for a snapshot peQL did not write
+    /// (its summary names no write and no facts directory), or whose write did not record
+    /// facts under the contract.
     pub async fn load_write_facts(
         &self,
         table: &Table,
@@ -379,12 +758,15 @@ impl IcebergLocation {
             .metadata()
             .snapshot_by_id(snapshot)
             .ok_or_else(|| self.no_snapshot(snapshot))?;
-        let Some(write) = snap.summary().additional_properties.get(SUMMARY_WRITE_ID) else {
+        let (Some(write), Some(dir)) = (
+            snap.summary().additional_properties.get(SUMMARY_WRITE_ID),
+            Self::writer_facts(snap),
+        ) else {
             return Ok(None);
         };
         let input = table
             .file_io()
-            .new_input(Self::write_facts_path(table, write, contract))?;
+            .new_input(format!("{dir}/{}", Self::write_facts_file(write, contract)))?;
         if !input.exists().await? {
             return Ok(None);
         }
@@ -406,9 +788,10 @@ impl IcebergLocation {
     /// from the schema by a write: another version of the contract, or a snapshot, still
     /// reads it, and the rows this write adds have no value for a column the contract does
     /// not name (null), so a table column the contract lacks that is required is refused.
-    /// The write starts from the table's current snapshot. Its data files land in the table's own directory when the table is
-    /// on this filesystem; otherwise under `staging`, and go to the table through its
-    /// `FileIO` when the write commits.
+    /// The write starts from the table's current snapshot. Its data files go where the table
+    /// has its writers put them ([`data_location`]): written there directly when that is on
+    /// this filesystem; otherwise under `staging`, and sent through the table's `FileIO` when
+    /// the write commits.
     pub(crate) async fn begin_write(
         &self,
         contract: &CompiledContract,
@@ -443,9 +826,8 @@ impl IcebergLocation {
                 }
             }
         }
-        let location = table.metadata().location().trim_end_matches('/').to_owned();
         let dir_id = Uuid::new_v4();
-        let prefix = format!("{location}/data/{dir_id}");
+        let prefix = format!("{}/{dir_id}", data_location(&table));
         let (dir, staged) = match local_dir(&prefix)? {
             Some(dir) => (dir, false),
             None => (staging.join(dir_id.to_string()), true),
@@ -656,6 +1038,22 @@ pub(crate) fn written_files(
     Ok(Arc::new(ListingTable::try_new(config)?))
 }
 
+/// Where a table has its writers put data files: the table property `write.data.path` when
+/// it is set (a writer kept to a directory of its own), `<location>/data` otherwise. No
+/// trailing `/`.
+fn data_location(table: &Table) -> String {
+    match table
+        .metadata()
+        .properties()
+        .get(iceberg::spec::TableProperties::PROPERTY_WRITE_DATA_LOCATION)
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty())
+    {
+        Some(path) => path.to_owned(),
+        None => format!("{}/data", table.metadata().location().trim_end_matches('/')),
+    }
+}
+
 /// The directory a table location names on this filesystem, where DataFusion's writer writes
 /// the data files; `None` for a location in another store (`s3://`, `gs://`, ...).
 fn local_dir(location: &str) -> Result<Option<PathBuf>> {
@@ -801,15 +1199,16 @@ impl Retrying {
 }
 
 /// What a write's snapshot does to the table's files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum WriteKind {
     /// Adds its files to the table's.
     Append,
     /// Replaces the table's files with its own, over the snapshot the write began from only.
     Overwrite,
-    /// Replaces the files of this snapshot with its own, which hold the same rows, and keeps
-    /// every file added since: see [`IcebergWrite::commit_rewrite`].
-    Rewrite(i64),
+    /// Replaces these files of a snapshot with its own, which hold the same rows, and keeps
+    /// every other file of the table, those added since among them: see
+    /// [`IcebergWrite::commit_rewrite`].
+    Rewrite(Arc<Replaced>),
 }
 
 /// A write in progress to one Iceberg table.
@@ -874,10 +1273,10 @@ impl IcebergWrite {
         &self.dir
     }
 
-    /// A path under the write's directory as the table's facts name it: relative to the
-    /// table's location, as [`IcebergLocation::files`] gives it.
-    pub(crate) fn table_relative(&self, under_dir: &str) -> String {
-        format!("data/{}/{under_dir}", self.id)
+    /// A file under the write's directory as the table's facts name it: by the path the
+    /// table records for it, as [`IcebergLocation::files`] gives it.
+    pub(crate) fn table_path(&self, under_dir: &str) -> String {
+        format!("{}/{under_dir}", self.prefix)
     }
 
     /// Commit the data files the parts wrote as one snapshot, with the writing contract and
@@ -910,8 +1309,12 @@ impl IcebergWrite {
                 contract.compilation_hash.clone(),
             ),
             (SUMMARY_WRITE_ID.to_owned(), self.id.clone()),
+            (
+                SUMMARY_FACTS.to_owned(),
+                IcebergLocation::own_facts(&table)?,
+            ),
         ]);
-        let committed = match self.kind {
+        let committed = match &self.kind {
             WriteKind::Append => {
                 summary.insert(SUMMARY_WRITE.to_owned(), "append".to_owned());
                 // The files are under this write's own directory, so no snapshot holds them:
@@ -929,9 +1332,9 @@ impl IcebergWrite {
                 summary.insert(SUMMARY_WRITE.to_owned(), "overwrite".to_owned());
                 self.commit_overwrite(&table, files, summary).await?
             }
-            WriteKind::Rewrite(of) => {
+            WriteKind::Rewrite(replaced) => {
                 summary.insert(SUMMARY_WRITE.to_owned(), "rewrite".to_owned());
-                self.commit_rewrite(table, files, summary, of).await?
+                self.commit_rewrite(table, files, summary, replaced).await?
             }
         };
         let snapshot = committed.metadata().current_snapshot().ok_or_else(|| {
@@ -1122,8 +1525,9 @@ impl IcebergWrite {
         table: Table,
         files: Vec<DataFile>,
         summary: HashMap<String, String>,
-        of: i64,
+        replaced: &Replaced,
     ) -> Result<Table> {
+        let of = replaced.of;
         let mut table = table;
         let md = table.metadata();
         if md.format_version() != FormatVersion::V2 {
@@ -1133,7 +1537,7 @@ impl IcebergWrite {
                 md.format_version()
             )));
         }
-        let mut rewritten = Rewritten::of(&self.location, &table, of).await?;
+        let mut rewritten = Rewritten::of(replaced);
         let mut retry = CommitRetry::of(&table)?.start();
         // Read what was appended since `of` before the first attempt, so that no attempt
         // spends the table's retries on reading manifests: an attempt reads only the ones
@@ -1145,7 +1549,16 @@ impl IcebergWrite {
         loop {
             table = self.reload(of).await?;
             let now = Self::current(&self.location, &table, of)?;
-            let (carried, totals) = rewritten.carried(&self.location, &table, now).await?;
+            let (carried, totals, from) = rewritten.carried(&self.location, &table, now).await?;
+            // Whose files the snapshot holds beside its own, for those who read no manifest.
+            let mut summary = summary.clone();
+            summary.insert(
+                SUMMARY_CARRIED.to_owned(),
+                from.iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
             let md = table.metadata();
             let list = format!(
                 "{}/peql-rewrite-base-{}.avro",
@@ -1238,7 +1651,19 @@ impl IcebergWrite {
 /// validates the same, and nothing about the files added meanwhile).
 struct Rewritten {
     snapshot: i64,
+    /// The manifests of the snapshot that list a replaced file.
     manifests: HashSet<String>,
+    /// What the replaced files add up to.
+    replaced: Totals,
+    /// The manifests listed in place of those, and what their files add up to.
+    kept: Vec<ManifestFile>,
+    kept_totals: Totals,
+    /// The snapshots that added the files of `kept`.
+    kept_from: BTreeSet<i64>,
+    /// The snapshots that added the data files of each manifest the rewrite carries forward
+    /// as it is: those of the rewritten snapshot from when its files were chosen, and those
+    /// added since as each is first met. A manifest is immutable, so each is told once.
+    from: HashMap<String, BTreeSet<i64>>,
     /// The manifests added since the snapshot that had to be read, and what their files add
     /// up to: a manifest is immutable, so it is read once however many attempts the rewrite
     /// makes.
@@ -1246,7 +1671,7 @@ struct Rewritten {
 }
 
 /// What a snapshot's data files add up to, as its summary counts them.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Totals {
     records: u64,
     files: u64,
@@ -1262,34 +1687,30 @@ impl Totals {
 }
 
 impl Rewritten {
-    async fn of(location: &IcebergLocation, table: &Table, snapshot: i64) -> Result<Rewritten> {
-        let snap = table
-            .metadata()
-            .snapshot_by_id(snapshot)
-            .ok_or_else(|| location.no_snapshot(snapshot))?;
-        let list = table.manifest_list_reader(snap).load().await?;
-        let manifests = list
-            .entries()
-            .iter()
-            .map(|m| m.manifest_path.clone())
-            .collect();
-        Ok(Rewritten {
-            snapshot,
-            manifests,
+    fn of(replaced: &Replaced) -> Rewritten {
+        Rewritten {
+            snapshot: replaced.of,
+            manifests: replaced.manifests.clone(),
+            replaced: replaced.totals.clone(),
+            kept: replaced.kept.clone(),
+            kept_totals: replaced.kept_totals.clone(),
+            kept_from: replaced.kept_from.clone(),
+            from: replaced.held_from.clone(),
             scanned: HashMap::new(),
-        })
+        }
     }
 
-    /// The manifests of `table`'s snapshot `now` that the rewrite keeps, every one added
-    /// since the rewritten snapshot, and what their data files add up to; refused when
-    /// anything since replaced or removed the rewritten snapshot's files, or could delete
-    /// rows of them.
+    /// The manifests of `table`'s snapshot `now` that the rewrite keeps (every one that lists
+    /// no replaced file, those added since the rewritten snapshot among them, and one in
+    /// place of each that lists a replaced file beside others), and what their data files
+    /// add up to, and the snapshots that added those files; refused when anything since
+    /// replaced or removed the replaced files, or could delete rows of them.
     async fn carried(
         &mut self,
         location: &IcebergLocation,
         table: &Table,
         now: i64,
-    ) -> Result<(Vec<ManifestFile>, Totals)> {
+    ) -> Result<(Vec<ManifestFile>, Totals, BTreeSet<i64>)> {
         let md = table.metadata();
         let of = self.snapshot;
         // The snapshots since, newest first, as `<id> (<what it did>)`.
@@ -1341,6 +1762,7 @@ impl Rewritten {
         let mut carried = Vec::new();
         let mut totals = Totals::default();
         let mut counted = Vec::new();
+        let mut from = self.kept_from.clone();
         for m in list.entries() {
             if self.manifests.contains(&m.manifest_path) {
                 continue;
@@ -1352,6 +1774,7 @@ impl Rewritten {
                 )));
             }
             carried.push(m.clone());
+            from.extend(self.added_by(table, m).await?);
             if let Some(seen) = self.scanned.get(&m.manifest_path) {
                 totals.add(seen);
                 continue;
@@ -1377,26 +1800,56 @@ impl Rewritten {
             }
         }
         // The bytes of the files are not in the list. The table's snapshots count them as
-        // they go (`total-files-size`), so those since `of` are the difference of the two
-        // counts; only when a snapshot does not count them are the manifests read.
-        let size = |id: i64| {
-            md.snapshot_by_id(id)?
-                .summary()
-                .additional_properties
-                .get("total-files-size")?
-                .parse::<u64>()
-                .ok()
-        };
-        match (size(now), size(of)) {
-            (Some(n), Some(o)) if n >= o => totals.bytes = n - o,
+        // they go (`total-files-size`), so what is kept is the table's count less the
+        // replaced files'; only when the snapshot does not count them are the manifests read.
+        let size = md
+            .snapshot_by_id(now)
+            .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+            .and_then(|s| s.parse::<u64>().ok());
+        // One in place of each manifest that listed a replaced file beside others.
+        carried.extend(self.kept.iter().cloned());
+        totals.files += self.kept_totals.files;
+        totals.records += self.kept_totals.records;
+        match size {
+            Some(n) if n >= self.replaced.bytes => totals.bytes = n - self.replaced.bytes,
             _ => {
                 for m in counted {
                     let seen = self.scan(table, m).await?;
                     totals.bytes += seen.bytes;
                 }
+                totals.bytes += self.kept_totals.bytes;
             }
         }
-        Ok((carried, totals))
+        Ok((carried, totals, from))
+    }
+
+    /// The snapshots that added the data files manifest `m` lists. A manifest that lists
+    /// only files its own snapshot added says so in its list entry, and is not read.
+    async fn added_by(&mut self, table: &Table, m: &ManifestFile) -> Result<BTreeSet<i64>> {
+        if let Some(known) = self.from.get(&m.manifest_path) {
+            return Ok(known.clone());
+        }
+        let own = (m.existing_files_count == Some(0)).then(|| {
+            if m.added_files_count == Some(0) {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([m.added_snapshot_id])
+            }
+        });
+        let from = match own {
+            Some(from) => from,
+            None => table
+                .manifest_reader()
+                .read(m)
+                .await?
+                .entries()
+                .iter()
+                .filter(|e| e.is_alive() && e.content_type() == DataContentType::Data)
+                .map(|e| e.snapshot_id().unwrap_or(m.added_snapshot_id))
+                .collect(),
+        };
+        self.from.insert(m.manifest_path.clone(), from.clone());
+        Ok(from)
     }
 
     /// What the data files of manifest `m`, added since the rewritten snapshot, add up to;

@@ -18,7 +18,11 @@ pub const MANIFEST_DIR: &str = "_peql/manifests";
 /// facts), in each file's `format` key. A file of another format, or with none, was recorded
 /// by another peQL and is treated as not recorded: the facts are computed again. A file of
 /// this format that does not decode is corrupt and refused.
-pub const FACTS_FORMAT: u64 = 3;
+///
+/// Format 4: a file of an Iceberg table is named by the path the table records for it (before,
+/// relative to the table's location, so one table had two data hashes when it was opened from
+/// two places), and a snapshot's facts name the parent they were computed over.
+pub const FACTS_FORMAT: u64 = 4;
 
 #[derive(Serialize)]
 struct Stored<'a, T: Serialize> {
@@ -73,7 +77,8 @@ pub enum FlagStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
-    /// Path relative to the binding root.
+    /// Path relative to the binding root; for a file of an Iceberg table, the path the table
+    /// records for it (a table's files need not be under its location).
     pub path: String,
     pub rows: i64,
     pub bytes: u64,
@@ -118,6 +123,12 @@ pub struct Manifest {
     /// The table snapshot this describes, for data in a table with snapshots (Iceberg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<i64>,
+    /// The manifest list `snapshot_id` had when this was computed: what the snapshot holds.
+    /// A snapshot keeps its id when its commit is made again over another table state (its
+    /// own parent, or one further back, replaced), and then has another list and other files
+    /// than these facts name: they describe the snapshot only while it has this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_list: Option<String>,
 }
 
 /// What a table holds, from its facts and never from its files: as Iceberg's snapshot summary

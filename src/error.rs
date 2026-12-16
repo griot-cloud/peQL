@@ -13,6 +13,12 @@ pub enum PeqlError {
     Denied { contract: String, rule: String },
     #[error("`{contract}` has no data yet; write to it first")]
     NotWritten { contract: String },
+    /// A read of a snapshot none of whose facts are recorded, by an engine that validates no
+    /// table inside a read ([`crate::Engine::without_validation_on_read`]).
+    #[error(
+        "`{contract}` has no recorded facts for snapshot {snapshot} of its table; validate it first"
+    )]
+    NotValidated { contract: String, snapshot: i64 },
     /// The deny-level guarantees the data broke when they were last decided.
     #[error("`{contract}` is not servable: {}", .breached.join(", "))]
     NotServable {

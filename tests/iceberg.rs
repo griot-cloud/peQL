@@ -1133,7 +1133,7 @@ async fn compaction_replaces_small_files_with_one_snapshot_and_keeps_every_row()
     // Nothing is small enough to be worth it: nothing happens.
     assert!(
         s.engine
-            .compact("demo/plain", 1, 2)
+            .compact("demo/plain", 1, 2, u64::MAX)
             .await
             .unwrap()
             .is_none()
@@ -1141,7 +1141,7 @@ async fn compaction_replaces_small_files_with_one_snapshot_and_keeps_every_row()
 
     let report = s
         .engine
-        .compact("demo/plain", u64::MAX, 2)
+        .compact("demo/plain", u64::MAX, 2, u64::MAX)
         .await
         .unwrap()
         .expect("three small files are compacted");
@@ -1188,7 +1188,7 @@ async fn compaction_replaces_small_files_with_one_snapshot_and_keeps_every_row()
     // One file left: nothing more to compact.
     assert!(
         s.engine
-            .compact("demo/plain", u64::MAX, 2)
+            .compact("demo/plain", u64::MAX, 2, u64::MAX)
             .await
             .unwrap()
             .is_none()
@@ -1356,7 +1356,7 @@ async fn compaction_commits_over_appends_that_land_while_it_runs_and_keeps_their
         });
     }
     let report = engine
-        .compact("demo/plain", u64::MAX, 2)
+        .compact("demo/plain", u64::MAX, 2, u64::MAX)
         .await
         .unwrap()
         .expect("three small files are compacted");
@@ -1405,6 +1405,24 @@ async fn compaction_commits_over_appends_that_land_while_it_runs_and_keeps_their
             .get("total-data-files")
             .map(String::as_str),
         Some("3")
+    );
+    // The snapshot names the writes whose files it holds beside its own: the two appends,
+    // and none of the three writes whose files it replaced.
+    let mut carried = appended.clone();
+    carried.sort();
+    assert_eq!(
+        snap.summary()
+            .additional_properties
+            .get(peql::iceberg_table::SUMMARY_CARRIED)
+            .map(String::as_str),
+        Some(
+            carried
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+                .as_str()
+        )
     );
     // One file for the six rows read, and each append's own file, carried forward.
     let now = snapshot_paths(&t, commit.snapshot_id).await;
@@ -1462,7 +1480,7 @@ async fn a_compaction_the_table_moves_under_at_every_commit_gives_up_and_keeps_e
                 .unwrap();
         });
     }
-    let refused = engine.compact("demo/plain", u64::MAX, 2).await;
+    let refused = engine.compact("demo/plain", u64::MAX, 2, u64::MAX).await;
     match refused {
         Err(PeqlError::Conflict(m)) => assert!(m.contains("attempts"), "{m}"),
         other => panic!("{:?}", other.map(|r| r.map(|r| r.snapshot))),
@@ -1501,7 +1519,7 @@ async fn compaction_is_refused_once_an_overwrite_replaced_the_files_it_read() {
             *overwrote.lock().unwrap() = Some(r.snapshot.unwrap().snapshot_id);
         });
     }
-    let refused = engine.compact("demo/plain", u64::MAX, 2).await;
+    let refused = engine.compact("demo/plain", u64::MAX, 2, u64::MAX).await;
     let overwrote = overwrote.lock().unwrap().expect("the overwrite landed");
     match refused {
         Err(PeqlError::Conflict(m)) => {
@@ -2057,7 +2075,7 @@ async fn a_validation_after_a_compaction_decides_the_compacted_snapshot() {
             .unwrap();
     }
     let compacted = engine
-        .compact("demo/unique", u64::MAX, 2)
+        .compact("demo/unique", u64::MAX, 2, u64::MAX)
         .await
         .unwrap()
         .expect("three small files are compacted")
@@ -2517,7 +2535,7 @@ async fn compacting_through_an_older_version_keeps_the_columns_it_does_not_name(
         .await
         .unwrap();
     let report = engine
-        .compact("demo/plain-v11", u64::MAX, 2)
+        .compact("demo/plain-v11", u64::MAX, 2, u64::MAX)
         .await
         .unwrap()
         .expect("three small files are compacted");
@@ -2746,7 +2764,7 @@ async fn compaction_that_never_wins(props: &[(&str, &str)], moves: i64) -> (i64,
                 .unwrap();
         });
     }
-    let refused = engine.compact("demo/plain", u64::MAX, 2).await;
+    let refused = engine.compact("demo/plain", u64::MAX, 2, u64::MAX).await;
     let made = moves - catalog.hooks.lock().unwrap().len() as i64;
     match refused {
         Err(PeqlError::Conflict(m)) => (made, m),
@@ -2939,7 +2957,7 @@ async fn compaction_among_hot_writers(writers: usize) -> bool {
     let hot = HotWriters::start(dir.path(), &catalog.inner, writers, 250);
     hot.appended(20).await;
     let during = hot.done.load(std::sync::atomic::Ordering::SeqCst);
-    let compacted = engine.compact("demo/plain", u64::MAX, 2).await;
+    let compacted = engine.compact("demo/plain", u64::MAX, 2, u64::MAX).await;
     let during = hot.done.load(std::sync::atomic::Ordering::SeqCst) - during;
     let (written, refused) = hot.stop().await;
     let committed = match &compacted {
@@ -2999,4 +3017,423 @@ async fn a_compaction_commits_while_six_writers_append_without_pause() {
     for _ in 0..3 {
         assert!(compaction_among_hot_writers(6).await);
     }
+}
+
+/// The paths under `dir`, every file, as strings.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path.display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A writer kept to a directory of its own (the table's `write.data.path` and
+/// `write.metadata.path`) puts its data files, its manifests and its facts there, and the
+/// snapshot it commits names where the facts are. A reader that opens the table from
+/// anywhere else, and validates nothing itself, reads the snapshot: it finds the writer's
+/// facts through the snapshot, names every file as the table records it, and has the data
+/// hash a validation of the whole table has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_kept_to_its_own_directory_leaves_facts_every_reader_finds() {
+    let s = setup().await;
+    let write = |from: i64| {
+        let engine = &s.engine;
+        async move {
+            engine
+                .write(
+                    "demo/readings",
+                    vec![batch(from, from + 9)],
+                    WriteMode::Append,
+                    OnWriteViolation::Warn,
+                )
+                .await
+                .unwrap()
+                .report
+        }
+    };
+    write(1).await;
+    let own = s._dir.path().join("writer-a");
+    let own_url = format!("file://{}", own.display());
+    set_properties(
+        &s.catalog,
+        "readings",
+        &[
+            ("write.data.path", &format!("{own_url}/data")),
+            ("write.metadata.path", &format!("{own_url}/metadata")),
+        ],
+    )
+    .await;
+    let second = write(11).await;
+    let snapshot = second.snapshot.unwrap().snapshot_id;
+
+    // Everything the writer made is in its directory, and the snapshot says where its facts are.
+    let made = files_under(&own);
+    assert!(
+        made.iter()
+            .any(|p| p.contains("/data/") && p.ends_with(".parquet")),
+        "{made:#?}"
+    );
+    assert!(
+        made.iter()
+            .any(|p| p.contains("/metadata/peql/writes/") && p.ends_with("demo__readings.json")),
+        "{made:#?}"
+    );
+    assert!(
+        made.iter()
+            .any(|p| p.ends_with(&format!("/metadata/peql/{snapshot}/demo__readings.json"))),
+        "{made:#?}"
+    );
+    let t = table(&s.catalog, "readings").await;
+    assert_eq!(
+        t.metadata()
+            .snapshot_by_id(snapshot)
+            .unwrap()
+            .summary()
+            .additional_properties
+            .get(peql::iceberg_table::SUMMARY_FACTS)
+            .map(String::as_str),
+        Some(format!("{own_url}/metadata/peql").as_str())
+    );
+
+    // Another opener, kept to another directory, that validates nothing.
+    let other_dir = s._dir.path().join("reader-b");
+    let other_url = format!("file://{}", other_dir.display());
+    set_properties(
+        &s.catalog,
+        "readings",
+        &[
+            ("write.data.path", &format!("{other_url}/data")),
+            ("write.metadata.path", &format!("{other_url}/metadata")),
+        ],
+    )
+    .await;
+    let reader = Engine::in_memory(s._dir.path().join("reader"))
+        .with_bindings(Arc::new(IcebergTables::new(s.catalog.clone())))
+        .without_validation_on_read();
+    reader.register_contract(&readings(), &schema()).unwrap();
+    let res = reader
+        .query(r#"SELECT COUNT(*) AS n FROM "demo/readings""#, &owner())
+        .await
+        .unwrap();
+    assert_eq!(res.envelope.rows, 1);
+    let facts = reader.manifest("demo/readings").unwrap().unwrap();
+    assert_eq!(facts.row_count, 20);
+    assert_eq!(facts.snapshot_id, Some(snapshot));
+    for f in &facts.files {
+        assert!(
+            f.path.starts_with("file://") || f.path.starts_with('/'),
+            "a file named relative to somewhere: {}",
+            f.path
+        );
+    }
+    assert!(
+        facts.files.iter().any(|f| f.path.starts_with(&own_url)),
+        "{:#?}",
+        facts.files
+    );
+    // The reader's directory holds the metadata file the property change made, and no facts.
+    let recorded: Vec<String> = files_under(&other_dir)
+        .into_iter()
+        .filter(|p| p.contains("/peql/"))
+        .collect();
+    assert!(
+        recorded.is_empty(),
+        "a reader that found the facts recorded them again: {recorded:#?}"
+    );
+    let whole = s.engine.validate("demo/readings").await.unwrap();
+    assert_eq!(
+        (whole.row_count, &whole.failures, &whole.data_hash),
+        (facts.row_count, &facts.failures, &facts.data_hash)
+    );
+}
+
+/// A snapshot keeps its id when its commit is rebased onto another parent, and then holds
+/// other files than the facts its writer recorded for it. Facts name the parent they were
+/// computed over: recorded under another parent they are passed over, and the snapshot's are
+/// its parent's with its write's. A reader that validates nothing and finds neither is
+/// refused by name, and validates nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn facts_recorded_for_another_listing_of_a_snapshot_are_not_its() {
+    let s = setup().await;
+    let mut snapshots = Vec::new();
+    for from in [1, 11] {
+        let r = s
+            .engine
+            .write(
+                "demo/readings",
+                vec![batch(from, from + 9)],
+                WriteMode::Append,
+                OnWriteViolation::Warn,
+            )
+            .await
+            .unwrap()
+            .report;
+        snapshots.push(r.snapshot.unwrap().snapshot_id);
+    }
+    let t = table(&s.catalog, "readings").await;
+    let root = t
+        .metadata()
+        .location()
+        .trim_start_matches("file://")
+        .trim_end_matches('/')
+        .to_owned();
+    // As a writer that lost the race left them: computed over a manifest list the snapshot
+    // no longer has (its commit was made again over the table as another writer left it), with
+    // rows that are not the table's.
+    let recorded = format!("{root}/metadata/peql/{}/demo__readings.json", snapshots[1]);
+    let mut facts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&recorded).unwrap()).unwrap();
+    let list = t
+        .metadata()
+        .snapshot_by_id(snapshots[1])
+        .unwrap()
+        .manifest_list()
+        .to_owned();
+    assert_eq!(facts["manifest_list"], list);
+    let lost = format!("{list}.lost");
+    facts["manifest_list"] = serde_json::json!(lost);
+    facts["row_count"] = serde_json::json!(999);
+    std::fs::write(&recorded, serde_json::to_vec(&facts).unwrap()).unwrap();
+
+    let reader = || {
+        let e = Engine::in_memory(s._dir.path().join("reader"))
+            .with_bindings(Arc::new(IcebergTables::new(s.catalog.clone())))
+            .without_validation_on_read();
+        e.register_contract(&readings(), &schema()).unwrap();
+        e
+    };
+    let count = r#"SELECT COUNT(*) AS n FROM "demo/readings""#;
+    let first = reader();
+    first.query(count, &owner()).await.unwrap();
+    let known = first.manifest("demo/readings").unwrap().unwrap();
+    assert_eq!(known.row_count, 20, "the parent's facts with the write's");
+    assert_eq!(known.manifest_list.as_deref(), Some(list.as_str()));
+
+    // What the reader recorded is the snapshot's as the table has it: the next finds it.
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&recorded).unwrap()).unwrap();
+    assert_eq!(on_disk["manifest_list"], list);
+    assert_eq!(on_disk["row_count"], 20);
+
+    // Neither the snapshot's facts nor its write's: nothing is validated inside the read.
+    facts["manifest_list"] = serde_json::json!(lost);
+    std::fs::write(&recorded, serde_json::to_vec(&facts).unwrap()).unwrap();
+    std::fs::remove_dir_all(format!("{root}/metadata/peql/writes")).unwrap();
+    let Err(refused) = reader().query(count, &owner()).await else {
+        panic!("a snapshot with no facts was read by a reader that validates nothing");
+    };
+    assert!(
+        matches!(
+            &refused,
+            PeqlError::NotValidated { contract, snapshot }
+                if contract == "demo/readings" && *snapshot == snapshots[1]
+        ),
+        "{refused}"
+    );
+    // A validation records them, and the reader that validates nothing then reads.
+    s.engine.validate("demo/readings").await.unwrap();
+    reader().query(count, &owner()).await.unwrap();
+}
+
+/// Readings of two regions, `east` rows in `EA` and `west` in `WA`, ids from `from`.
+fn lopsided(from: i64, east: i64, west: i64) -> RecordBatch {
+    let ids: Vec<i64> = (from..from + east + west).collect();
+    let region = |i: &i64| if *i < from + east { "EA" } else { "WA" };
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(
+                ids.iter().map(region).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                ids.iter().map(|i| format!("M{i:06}")).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(ids.clone())),
+        ],
+    )
+    .unwrap()
+}
+
+/// A compaction replaces the small files and nothing else: a file that is not small is not
+/// written again, and stays listed where one manifest listed it beside a small one. It takes
+/// no more files than it is given room for, leaves the rest for the next, and the facts
+/// after it are those a validation of the whole table finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_rewrites_the_small_files_and_leaves_the_others() {
+    let s = setup().await;
+    // Each write makes one manifest listing a large file (EA) beside a small one (WA).
+    let mut last = 0;
+    let mut writes = Vec::new();
+    for i in 0..4 {
+        last = s
+            .engine
+            .write(
+                "demo/readings",
+                vec![lopsided(i * 10_000 + 1, 5_000, 3)],
+                WriteMode::Append,
+                OnWriteViolation::Warn,
+            )
+            .await
+            .unwrap()
+            .report
+            .snapshot
+            .unwrap()
+            .snapshot_id;
+        writes.push(last);
+    }
+    writes.sort();
+    let t = table(&s.catalog, "readings").await;
+    let before = snapshot_paths(&t, last).await;
+    assert_eq!(before.len(), 8);
+    let size = |p: &String| std::fs::metadata(p).unwrap().len();
+    let (large, small): (Vec<String>, Vec<String>) = before
+        .iter()
+        .cloned()
+        .partition(|p| p.contains("region=EA"));
+    assert_eq!((large.len(), small.len()), (4, 4));
+    let largest_small = small.iter().map(size).max().unwrap();
+    let smallest_large = large.iter().map(size).min().unwrap();
+    assert!(largest_small < smallest_large);
+    let threshold = largest_small + 1;
+
+    // Room for no two small files: nothing to do.
+    assert!(
+        s.engine
+            .compact("demo/readings", threshold, 2, largest_small)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Room for three of the four.
+    let room: u64 = {
+        let mut sizes: Vec<u64> = small.iter().map(size).collect();
+        sizes.sort();
+        sizes[..3].iter().sum::<u64>() + sizes[3] - 1
+    };
+    let first = s
+        .engine
+        .compact("demo/readings", threshold, 2, room)
+        .await
+        .unwrap()
+        .expect("three small files are compacted");
+    assert_eq!(first.rows_written, 9);
+    let t = table(&s.catalog, "readings").await;
+    let after = snapshot_paths(&t, first.snapshot.unwrap().snapshot_id).await;
+    assert_eq!(after.len(), 4 + 1 + 1, "{after:#?}");
+    for p in &large {
+        assert!(after.contains(p), "a large file was replaced: {p}");
+    }
+    assert_eq!(after.iter().filter(|p| small.contains(p)).count(), 1);
+    // Each of the four writes still holds its large file, and the snapshot says so: whoever
+    // gives a reader the writers' directories reads them here.
+    assert_eq!(
+        t.metadata()
+            .current_snapshot()
+            .unwrap()
+            .summary()
+            .additional_properties
+            .get(peql::iceberg_table::SUMMARY_CARRIED)
+            .map(String::as_str),
+        Some(
+            writes
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+                .as_str()
+        )
+    );
+
+    // The rest, with the file the first compaction made if it is still small.
+    let second = s
+        .engine
+        .compact("demo/readings", u64::MAX / 2, 2, u64::MAX)
+        .await
+        .unwrap()
+        .expect("what is left is compacted");
+    let done = second.snapshot.unwrap().snapshot_id;
+    assert_eq!(
+        second.snapshot.unwrap().parent_snapshot_id,
+        first.snapshot.map(|c| c.snapshot_id)
+    );
+    let t = table(&s.catalog, "readings").await;
+    let now = snapshot_paths(&t, done).await;
+    assert!(now.len() < after.len(), "{now:#?}");
+    // Every file was written again: the snapshot holds no file of an earlier write.
+    assert_eq!(
+        t.metadata()
+            .current_snapshot()
+            .unwrap()
+            .summary()
+            .additional_properties
+            .get(peql::iceberg_table::SUMMARY_CARRIED)
+            .map(String::as_str),
+        Some("")
+    );
+
+    // Every row, once; the snapshot before every compaction is still readable from its files.
+    let all = r#"SELECT * FROM "demo/readings" ORDER BY id"#;
+    let rows = s.engine.query(all, &owner()).await.unwrap();
+    let mut want: Vec<i64> = (0..4)
+        .flat_map(|i| i * 10_000 + 1..i * 10_000 + 1 + 5_003)
+        .collect();
+    want.sort();
+    assert_eq!(ids(&rows.batches), want);
+    let then = s
+        .engine
+        .query_as_of(
+            all,
+            &owner(),
+            &AsOf::current().with("demo/readings", last),
+            OnReadViolation::Exclude,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&then.batches), want);
+    for p in &before {
+        assert!(std::path::Path::new(p).exists(), "{p}");
+    }
+
+    // The facts are the table's, to a reader that validates nothing.
+    let reader = Engine::in_memory(s._dir.path().join("reader"))
+        .with_bindings(Arc::new(IcebergTables::new(s.catalog.clone())))
+        .without_validation_on_read();
+    reader.register_contract(&readings(), &schema()).unwrap();
+    reader
+        .query(r#"SELECT COUNT(*) AS n FROM "demo/readings""#, &owner())
+        .await
+        .unwrap();
+    let facts = reader.manifest("demo/readings").unwrap().unwrap();
+    let whole = s.engine.validate("demo/readings").await.unwrap();
+    assert_eq!(
+        (whole.row_count, &whole.failures, &whole.data_hash),
+        (facts.row_count, &facts.failures, &facts.data_hash)
+    );
+    assert_eq!(facts.row_count, 4 * 5_003);
+    // Nothing the compactions read through is left beside the table's metadata.
+    let root = t
+        .metadata()
+        .location()
+        .trim_start_matches("file://")
+        .trim_end_matches('/')
+        .to_owned();
+    let left: Vec<String> = files_under(std::path::Path::new(&root))
+        .into_iter()
+        .filter(|p| p.contains("peql-rewrite-reads-") || p.contains("peql-rewrite-base-"))
+        .collect();
+    assert!(left.is_empty(), "{left:#?}");
 }
